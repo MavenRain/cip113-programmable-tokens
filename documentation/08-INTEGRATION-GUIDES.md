@@ -189,7 +189,7 @@ In general, programmable token addresses will hold minimal ADA (just the minimum
 | Not registering the stake address | The script stake address for `programmable_logic_global` and the `transfer_logic_script` must be registered on-chain before use. If not registered, the withdraw-zero invocation will fail at the ledger level. |
 | Wrong credential convention | If the token protocol uses payment keys but the wallet constructs the address with the stake key (or vice versa), the balance will appear as zero and transfers will fail. |
 | Caching a registry-node reference input | A registry node UTxO is consumed and re-created when a token is registered around it, or when its node is updated in place. A transfer that references a stale (now-spent) node UTxO will fail. Resolve the covering/exists node at build time, and on failure **re-resolve against the current registry and rebuild** rather than retrying the same reference. See the registration-contention limitation in [`02-ARCHITECTURE.md`](./02-ARCHITECTURE.md#registration-contention-a-linked-list-limitation). |
-| Caching a token's logic **credentials** | A registry node's `transfer_logic_script`, `third_party_transfer_logic_script`, `global_state_cs`, and `protected_prefixes` are **live, mutable configuration** — the token's issuer can update them in place, and the change is **retroactive** (it governs all existing holders on their next spend). Do not cache these credentials as immutable facts derived once at registration. Always resolve the **current** registry node at transaction-build time, and monitor registry-node updates for the policies you support. (`key`, `next`, and `minting_logic_script` are the only frozen fields.) |
+| Caching a token's logic **credentials** | A registry node's `transfer_logic_script`, `third_party_transfer_logic_script`, `unfracking_logic_script`, and `global_state_cs` are **live, mutable configuration** — the token's issuer can update them in place, and the change is **retroactive** (it governs all existing holders on their next spend). Do not cache these credentials as immutable facts derived once at registration. Always resolve the **current** registry node at transaction-build time, and monitor registry-node updates for the policies you support. (`key`, `next`, and `minting_logic_script` are the only frozen fields.) |
 
 ### UTxO Hygiene & Anti-Injection
 
@@ -246,16 +246,20 @@ tokens expose extra risk data worth surfacing:
   output with the user's tokens). Suppress it for a **continuing output** (an
   input already held the same combination) and for recognized dApp interactions.
 
-**Recovery — separating a co-mingled UTxO.** If assets do end up co-located, the
-holder can split the UTxO into single-policy UTxOs so a freeze on one policy no
-longer holds the others hostage. Depending on the deployed protocol version this
-is done by an ordinary owner-authorized re-arrangement of the holder's own
-UTxOs; where the protocol provides a dedicated same-owner restructuring action,
-it performs this split without requiring the frozen policy's consent, so the
-legitimate token is freed and the suspicious token is isolated in its own UTxO.
-The practical consequence for users: **freeze-for-ransom only works if the
-tokens cannot be separated** — a wallet that supports both the prevention above
-and this separation defangs the scam, and users should never pay.
+**Recovery — separating a co-mingled UTxO.** If assets do end up co-located,
+the **Unfracking action** splits the UTxO: acting on one policy strips its
+tokens into their own UTxO at the same owner, without the frozen policy's
+transfer logic consenting (that bypass is the action's purpose). It is gated
+by the *acted* policy's issuer: the registry node's `unfracking_logic_script`
+hook must be set and its withdraw-0 invoked — an unset hook means that policy
+cannot be unfracked. Wallets should therefore check hook availability when
+offering recovery, and note the escape route only needs ONE cooperating
+issuer: when a scam token has no hook, act on the *legitimate* policy (whose
+issuer set one) and pull it out, leaving the scam token isolated with its
+dust. The practical consequence for users: **co-location ransom against a
+hook-enabled token controls nothing but its own dust UTxO** — a wallet
+supporting the prevention above and this separation defangs the scam, and
+users should never pay.
 
 **Legitimate exceptions.** Multi-asset programmable UTxOs are not inherently
 suspicious:
@@ -349,7 +353,8 @@ Programmable token transactions come in two flavors, distinguishable by the rede
 | Transaction Type | Redeemer | Characteristics |
 |-----------------|----------|-----------------|
 | **Transfer** (`TransferAct`) | `TransferAct { proofs }` | Owner-authorized. Stake credential owner signed or invoked. Input and output may have different stake credentials. |
-| **Administrative** (`ThirdPartyAct`) | `ThirdPartyAct { ... }` | Admin-authorized (forced transfer / seizure / burn). No owner signature required. The continuing output preserves the holder's address and datum; only the subject policy's non-protected tokens change. |
+| **Administrative** (`ThirdPartyAct`) | `ThirdPartyAct { registry_node_idx, outputs_start_idx }` | Admin-authorized (forced transfer / seizure / burn). No owner signature required. The continuing output preserves the holder's address and datum; only the subject policy's tokens (and ada, upward only) change. |
+| **Unfracking** (`UnfrackingAct`) | `UnfrackingAct` (PLG) + `UnfrackingRedeemer { registry_node_idx, outputs_start_idx }` (standalone validator) | Holder-authorized, issuer-gated restructuring: one policy's tokens regroup among the same owner's UTxOs; everything else is byte-preserved. Not a transfer — same owner before and after. |
 
 Explorers should display these differently — a third-party action is not a voluntary transfer and should be flagged as an administrative/compliance action.
 
@@ -360,6 +365,7 @@ The on-chain registry is a sorted linked list of `RegistryNode` UTxOs. Indexers 
 - **Registered tokens**: Each node's `key` is a registered programmable token policy ID.
 - **Transfer logic**: Each node's `transfer_logic_script` indicates the substandard governing the token.
 - **Third-party logic**: Each node's `third_party_transfer_logic_script` indicates the admin/compliance script.
+- **Unfracking hook**: Each node's `unfracking_logic_script` gates holder restructuring (`empty_vkey` = unavailable for that token).
 - **Global state**: Each node's `global_state_cs` may point to additional on-chain state (e.g., a denylist).
 
 #### Compliance Events (Freeze-and-Seize Substandard)

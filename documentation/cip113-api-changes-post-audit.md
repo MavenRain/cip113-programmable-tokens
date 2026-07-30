@@ -3,7 +3,7 @@ DOC-KIND: api-surface-delta
 AUDIENCE: off-chain integrators (tx builders, indexers, custodial software, wallets)
 FORMAT: agentic-first (before→after code blocks, file:symbol anchors, action tables, verifiable checklist) — also human-readable
 BASELINE: 8143853 (pre-audit, 2026-04-28)
-TARGET:   3a6d8d6 (main, 2026-07-16) + re-audit R-01..R-06 (R-01/R-06 landed; R-03/R-04 pending — see §12)
+TARGET:   current main (2026-07-30) — all audit + re-audit + closure fixes landed (R-01..R-06, [AL] #96 ratchet, unfracking v2)
 COMPANION: cip113-substandard-upgrade-guide.md  (the conceptual/behavioural layer: what the changes MEAN for a substandard author)
 CANONICAL-SOURCE: validators/ and lib/ always win over this doc; each claim is anchored to file:symbol
 -->
@@ -36,13 +36,17 @@ If your code reads or writes any of:
 | | Commit | Date | Description |
 |---|---|---|---|
 | **Pre-audit baseline** | `8143853` | 2026-04-28 | "chore: removed unwanted build script" — last commit before audit findings started landing |
-| **Current `main`** | `3a6d8d6` | 2026-07-16 | "fix(registry_spend): R-01 — a registry-node spend cannot issue its own token (#88)" |
+| **Current `main`** | post-`#98` | 2026-07-30 | audit closure: lovelace ratchet + unfracking v2 |
 
 The audit-remediation PRs landing between them (newest first):
 
 ```
+#98     feat(unfracking): v2 — issuer-gated hook (default-deny) + full strip
+#97     fix(third_party): [AL] issue #96 lovelace ratchet
+#92     fix(registry_mint): R-06 — remove redundant RegistryInsert mode
+#90     fix(third_party): R-03 — remove pair-local no-op guard
+#89     fix(issuance_mint): R-04 — no PLB escape for net-positive mints
 3a6d8d6 fix(registry_spend): R-01 — node spend cannot issue its own token (#88)
-17ef775 feat: control & admin scope — protected prefixes (Findings 01,15,16,18) (#82)
 cbedcfe feat(unfracking): Finding 17 — same-owner PLB UTxO restructuring (#78)
 39a6b1e Merge #81 — registry design limitation (Finding 05 / contention)
 8e42d65 fix(issuance_mint): Finding 04 — precise per-redeemer scope delegation (#80)
@@ -56,12 +60,16 @@ ebd9ffa chore: added ref script validation (#69)
 0a04cc2 Fix audit findings 3, 8 and 9 (#51)
 ```
 
-> **What changed since the 2026-05-26 revision of this doc.** Sections §1–§6
-> (unchanged in substance) cover everything through `ebd9ffa`. Sections
-> §7–§12 are new: registry-node field updates (§7), the `unfracking_cred`
-> protocol-params field (§8), the `UnfrackingAct` / reshaped `ThirdPartyAct`
-> PLG redeemer (§9), third-party protected prefixes & anti-injection (§10),
-> the pure-mint transfer contract (§11), and the re-audit layer (§12).
+> **What changed since the 2026-07-16 revision of this doc.** (1) The interim
+> `protected_prefixes` registry field and its per-pair check are GONE — if you
+> coded against that revision, drop the field from datum constructors and move
+> CIP-68/102 shielding into your third-party logic. (2) `RegistryNode` gained
+> `unfracking_logic_script` at position #6 (before `global_state_cs`) — the
+> issuer's unfracking hook, default-deny. (3) Unfracking is v2: issuer-gated,
+> single-policy, full-strip; the standalone validator takes a new
+> `UnfrackingRedeemer` (§9). (4) `ThirdPartyAct` pair-level ada is a one-way
+> ratchet, no longer exact equality (§10). (5) R-03/R-04/R-06 all landed
+> (§12). Sections §1–§6 are unchanged in substance.
 
 Validators with **no public-surface changes** since baseline (no off-chain
 impact):
@@ -87,10 +95,12 @@ The rest of this document walks through the components that did change.
 | `RegistryInsert` withdrawal requirement | The substandard's withdraw-0 (`minting_logic_script` credential) **must** appear in `tx.withdrawals`, even when the registration carries no first mint. |
 | `issuance_mint` delegation signal | `issuance_mint` now consults `tx.withdrawals` (looking for `plg_stake_cred`), not `tx.inputs` (looking for PLB spends), to decide whether to delegate output-custody to PLGlobal. |
 | `ThirdPartyAct` continuing outputs | Must now preserve `reference_script` of the paired input (in addition to address and datum). Tx builders that strip ref scripts on seize-style outputs will be rejected. |
-| `RegistryNode` datum (again) | **Add** a 7th field `protected_prefixes: List<ByteArray>` at the end. Datum CBOR shape changed again since the 2026-05-26 revision. See [§7](#7-registry-node-field-updates--in-place-node-upgradability). |
-| Registry-node **updates** | New capability: a node's `transfer_logic_script` / `third_party_transfer_logic_script` / `global_state_cs` / `protected_prefixes` can be changed by **re-spending the node UTxO** via `registry_spend` (authorised by its `minting_logic_script` withdraw-0). Indexers must treat these as **live, not frozen**. See [§7](#7-registry-node-field-updates--in-place-node-upgradability). |
+| `RegistryNode` datum (again) | **Add** a 6th field `unfracking_logic_script: Credential` (position #6, BEFORE `global_state_cs` which becomes #7). `empty_vkey` = unfracking forbidden. See [§7](#7-registry-node-field-updates--in-place-node-upgradability). |
+| Registry-node **updates** | New capability: a node's `transfer_logic_script` / `third_party_transfer_logic_script` / `unfracking_logic_script` / `global_state_cs` can be changed by **re-spending the node UTxO** via `registry_spend` (authorised by its `minting_logic_script` withdraw-0). Indexers must treat these as **live, not frozen**. See [§7](#7-registry-node-field-updates--in-place-node-upgradability). |
 | Protocol-params datum | **Add** a 3rd field `unfracking_cred: Credential`. Deploy tooling that writes the params datum must include it. See [§8](#8-protocol-params-datum--new-unfracking_cred-field). |
 | PLG redeemer | **Add** `UnfrackingAct` (no payload); `ThirdPartyAct` now carries `{registry_node_idx, outputs_start_idx}`. See [§9](#9-programmable_logic_global-redeemer--unfrackingact--reshaped-thirdpartyact). |
+| Unfracking (standalone validator) | New redeemer `UnfrackingRedeemer { registry_node_idx, outputs_start_idx }`; the acted policy's registry-node **hook withdraw-0** must be in `tx.withdrawals`. Issuer-gated, default-deny. See [§9](#9-programmable_logic_global-redeemer--unfrackingact--reshaped-thirdpartyact). |
+| `ThirdPartyAct` pair ada | Each continuing output must carry **at least** the paired input's lovelace (one-way ratchet). Builders that rebuild outputs at exact input ada still pass; draining ada fails. See [§10](#10-third-party-action--ada-ratchet--anti-injection). |
 | `TransferAct` proofs | Supply **exactly one proof per PLB *input* policy**; do **not** supply a proof for a policy that only appears in `tx.mint` (pure mint) — it is rejected as surplus. See [§11](#11-transfer-pure-mints-no-longer-require-a-proof-finding-02). |
 
 A dedicated walkthrough of the two registration flows (with and without a
@@ -184,28 +194,30 @@ pub type RegistryNode {
   minting_logic_script: Credential,             // NEW (position #3, this window)
   transfer_logic_script: Credential,
   third_party_transfer_logic_script: Credential,
-  global_state_cs: ByteArray,
-  protected_prefixes: List<ByteArray>,          // NEW (position #7, Finding 18 — see §7/§10)
+  unfracking_logic_script: Credential,          // NEW (position #6 — the issuer's unfracking hook; see §7/§9)
+  global_state_cs: ByteArray,                   // now position #7
 }
 ```
 
 Off-chain impact:
 
-- Anyone constructing a `RegistryNode` datum CBOR must include `minting_logic_script`
-  at index 2 (between `next` and `transfer_logic_script`) **and**
-  `protected_prefixes` as the final field.
+- Anyone constructing a `RegistryNode` datum CBOR must include
+  `minting_logic_script` at index 2 (between `next` and
+  `transfer_logic_script`) **and** `unfracking_logic_script` at index 5
+  (between `third_party_transfer_logic_script` and `global_state_cs`).
 - Anyone parsing legacy pre-audit registry UTxOs will need to handle both
   shapes during migration (no automatic ledger migration — new nodes are
   inserted with the new shape).
 - `registry_mint` enforces that `minting_logic_script` equals the value
   supplied in the `RegistryInsert` redeemer, and that both are cryptographically
   bound to `key`. The field cannot lie.
-- `protected_prefixes` is a list of 4-byte CIP-67 asset-name label prefixes,
-  **strictly ascending** and **append-only** across updates. It marks companion
-  assets (e.g. CIP-68 label 100, CIP-102 label 500) that `ThirdPartyAct` may
-  neither seize nor burn. See [§7](#7-registry-node-field-updates--in-place-node-upgradability)
-  (mutability) and [§10](#10-third-party-action--protected-prefixes--anti-injection)
-  (enforcement).
+- `unfracking_logic_script` is the issuer's **unfracking constraint hook** —
+  either `empty_vkey` (`VerificationKey("")`, meaning unfracking of this
+  policy is FORBIDDEN — the default) or a strict 28-byte credential whose
+  withdraw-0 must accompany every `UnfrackingAct` on the policy. See
+  [§7](#7-registry-node-field-updates--in-place-node-upgradability)
+  (mutability) and [§9](#9-programmable_logic_global-redeemer--unfrackingact--reshaped-thirdpartyact)
+  (the action).
 
 ---
 
@@ -501,8 +513,8 @@ that tx → the "update" branch). The rules are in
 | `minting_logic_script` | **No** — bound to `key` |
 | `transfer_logic_script` | **Yes** (must be a 28-byte credential) |
 | `third_party_transfer_logic_script` | **Yes** (28-byte credential) |
+| `unfracking_logic_script` | **Yes** (`empty_vkey` or a 28-byte credential; freely settable and unsettable) |
 | `global_state_cs` | **Yes** (28 bytes or empty) |
-| `protected_prefixes` | **Yes, APPEND-ONLY** (4-byte, strictly-ascending; new ⊇ old) |
 
 **Authority.** The update is valid only if the node's `minting_logic_script` is
 a `Script` credential **and** its withdraw-0 is invoked in the update tx. A
@@ -517,8 +529,8 @@ spend.
 **Off-chain impact:**
 
 - **Indexers / wallets / custodial software: treat `transfer_logic_script`,
-  `third_party_transfer_logic_script`, `global_state_cs`, and
-  `protected_prefixes` as LIVE.** Resolve them fresh from the current node at
+  `third_party_transfer_logic_script`, `unfracking_logic_script`, and
+  `global_state_cs` as LIVE.** Resolve them fresh from the current node at
   transaction-build time; do not cache them as immutable. A token's governance
   can change under existing holders. *(This is a behavioural change with no
   signature change — the classic silent breakage.)*
@@ -572,25 +584,51 @@ pub type ProgrammableLogicGlobalRedeemer {
 }
 ```
 
-**`UnfrackingAct`** lets a holder redistribute programmable tokens they already
-hold across their own PLB UTxOs, value-preserving and same-owner, **without**
-invoking any substandard transfer logic. PLG only checks that the `unfracking`
-withdraw-0 validator (from `unfracking_cred`, §8) is invoked; the invariants
-live in that standalone validator.
+**`UnfrackingAct`** lets a holder restructure the PLB UTxOs they own for **one
+registered policy** — value-preserving, same-owner, **without** invoking any
+transfer logic, and **gated by the acted policy's issuer** (default-deny). PLG
+only checks that the `unfracking` withdraw-0 validator (from `unfracking_cred`,
+§8) is invoked; the invariants live in that standalone validator, which has its
+own redeemer:
+
+```aiken
+// lib/types.ak — redeemer of the standalone unfracking validator
+pub type UnfrackingRedeemer {
+  registry_node_idx: Int,   // acted policy's registry node in reference inputs
+  outputs_start_idx: Int,   // where the paired continuing outputs begin
+}
+```
+
+The standalone validator enforces: the acted policy's
+`unfracking_logic_script` (registry node field #6, §2) withdraw-0 present —
+`empty_vkey` means the action is impossible for that policy; single owner
+(every PLB input carries the stake credential pinned by the first; vkey signs,
+script stake's withdraw-0 runs); per-pair full strip (address / datum /
+reference script / every non-acted policy byte-identical, the acted policy
+entirely absent from the continuing output; ada unconstrained); `tx.mint`
+zero; and strict conservation (acted totals over the owner's non-paired
+outputs == totals over the inputs).
 
 **Off-chain impact:**
 
 - Tx builders on the admin path must encode `ThirdPartyAct` with the two named
   fields.
-- Builders wanting to split multi-policy UTxOs into single-policy UTxOs use
-  `UnfrackingAct` (no payload) plus the `unfracking` withdraw-0. This action is
-  invisible to your transfer logic — indexers tracking movement via transfer
-  logic must account for it separately.
+- Unfracking builders must: reference the acted policy's registry node and
+  pass its index in `UnfrackingRedeemer`; include FOUR withdraw-0s at most
+  (PLG, the `unfracking` validator, the policy's hook, the owner's stake
+  script — or a vkey signature instead of the last); pair every PLB input
+  positionally with a continuing output stripped of the acted policy; route
+  all stripped tokens to outputs at the owner's own address.
+- A policy whose node carries `empty_vkey` in `unfracking_logic_script`
+  **cannot** be unfracked — do not offer the action for it.
+- This action is invisible to transfer logic — indexers tracking movement via
+  transfer-logic invocations must account for it separately (same owner
+  before/after; not a transfer).
 - Anyone decoding the PLG redeemer must handle the new third variant.
 
 ---
 
-## 10. Third-party action — protected prefixes + anti-injection
+## 10. Third-party action — ada ratchet + anti-injection
 
 Beyond the `reference_script` preservation of §5, `ThirdPartyAct` gained two
 invariants in `validators/programmable_logic/third_party.ak`:
@@ -599,21 +637,29 @@ invariants in `validators/programmable_logic/third_party.ak`:
   the subject policy (`expect !dict.is_empty(input_tokens_at)`). The admin
   cannot conjure the policy onto a UTxO that never held it, nor drag an
   unrelated UTxO into the action.
-- **Protected prefixes (Finding 18, #82).** Any token of the subject policy
-  whose CIP-67 label prefix is in the node's `protected_prefixes` must be
-  **byte-equal** between the paired input and output — it can be neither
-  extracted nor burned ("preserve, not fail"). The unprotected remainder stays
-  fully seizable.
+- **Ada ratchet ([AL] issue #96, #97).** Each continuing output must carry
+  **at least** its paired input's lovelace (`output_lovelace >=
+  input_lovelace`; `assets.split_lovelace` peels the ada entry off both sides
+  before the per-policy comparison). One-way by design: allowing less would
+  let the admin drain holder ada (a non-programmable asset); requiring
+  equality would let a protocol-parameter rise of the min-ADA calculation
+  make seizure of an existing UTxO permanently unsatisfiable.
+
+Token-level carve-outs (e.g. shielding CIP-68 label-100 reference NFTs or
+CIP-102 label-500 royalty tokens from seizure) are **not** a framework
+feature: the framework's admin scope is per-policy. They are enforced by the
+policy's own `third_party_transfer_logic_script`, which is guaranteed to run
+on every `ThirdPartyAct` with full transaction visibility — see
+[`03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md`](./03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md) §2.2.
 
 **Off-chain impact:** seize-style tx builders must (a) only target inputs that
-already hold the subject policy, and (b) leave protected-prefixed tokens
-untouched on the continuing output. Registration is where you *declare* the
-protected prefixes (append-only thereafter). No PLG redeemer signature change.
+already hold the subject policy, and (b) give each continuing output at least
+the paired input's lovelace (copying the input value and adjusting only the
+subject policy naturally satisfies this). No PLG redeemer signature change.
 
-> **Note (re-audit R-03, pending).** A former per-pair "the subject amount must
-> change" anti-DoS guard is being removed on a separate branch (§12). It does
-> not affect the CBOR surface; it only means a no-op respend is no longer
-> rejected by the validator.
+> **Note (re-audit R-03, landed in #90).** A former per-pair "the subject
+> amount must change" anti-DoS guard was removed. No CBOR surface change; a
+> no-op respend is accepted by the validator (bounded by tx fees).
 
 ---
 
@@ -637,7 +683,7 @@ pure-mint policies.
 
 ---
 
-## 12. Re-audit layer (R-01 … R-05)
+## 12. Re-audit layer (R-01 … R-06)
 
 The second audit ("re-audit") reviewed the first-audit fixes. Status on `main`:
 
@@ -645,12 +691,12 @@ The second audit ("re-audit") reviewed the first-audit fixes. Status on `main`:
 |---|---|---|---|
 | **R-01** | A registry-node spend cannot issue its own token; registry-lifecycle authority documented | `registry_spend` guard (§7) | **Landed (#88)** |
 | **R-02** | Registry lifecycle authority & mutability documentation | none (docs) | Landed |
-| **R-03** | Remove the pair-local no-op guard on `ThirdPartyAct` (bypassable; aggregate check too costly) | none — a no-op respend becomes accepted; no CBOR change (§10 note) | **Pending** (branch `fix/r03-remove-pair-local-noop-guard`) |
-| **R-04** | Issuance custody escape — net-positive mints must land at PLB even when pre-existing supply exists | `issuance_mint` output-custody tightening; no signature change | **Pending** (two candidate branches) |
+| **R-03** | Remove the pair-local no-op guard on `ThirdPartyAct` (bypassable; aggregate check too costly) | none — a no-op respend is accepted; no CBOR change (§10 note) | **Landed (#90)** |
+| **R-04** | Issuance custody escape — net-positive mints must land at PLB even when pre-existing supply exists | `issuance_mint` output-custody tightening; no signature change | **Landed (#89)** |
 | **R-05** | Unfracking module documentation (ADA-out allowed; non-ADA-non-programmable-out forbidden) | none (docs) | Landed |
 | **R-06** | Redundant registration-mode tag removed from `RegistryInsert` before release | `RegistryInsert` = `{key, minting_logic_script}` (§1.3); `registry_mint` hash changes | **Landed (#92)** |
 
-When R-03 and R-04 land in `main`, this section and §10/§4 will be updated.
+All re-audit items are on `main`. The audit-closure layer on top of them: the [AL] issue #96 ada ratchet (#97, §10) and unfracking v2 (#98, §9).
 
 ---
 
@@ -668,8 +714,8 @@ When R-03 and R-04 land in `main`, this section and §10/§4 will be updated.
 | 10 | Redundant single-mint redeemer check | removed from `issuance_mint` |
 | 12 | UTxO contamination in ThirdPartyAct | `third_party.ak` anti-injection (§10) |
 | 13 | Reference script preservation in ThirdPartyAct | `third_party.ak` reference-script equality (§5) |
-| 17 | Unfracking action | `UnfrackingAct` + `unfracking_cred` (§8, §9) |
-| 18 | Admin/control scope — protected prefixes | `RegistryNode.protected_prefixes` (§7, §10) |
+| 17 | Unfracking action | `UnfrackingAct` + `unfracking_cred` (§8, §9); made issuer-gated (v2) at audit closure |
+| 18 | Admin/control scope | resolved as documentation + substandard responsibility (token-level carve-outs live in the policy's third-party logic — §10) |
 | 19 | Redundant length/ordering checks in RegistryInsert | `registry_mint` internal (#70) |
 | R-01 | Node spend cannot issue its own token | `registry_spend` guard (§7, §12) |
 | R-06 | Redundant `RegistryInsert` registration-mode tag | removed before release — final redeemer is `{key, minting_logic_script}` (§1.3) |
@@ -704,19 +750,22 @@ When upgrading off-chain integration:
       being minted — the registry validator now requires it explicitly.
 - [ ] If your tx builder uses the `ThirdPartyAct` path, ensure the continuing
       PLB outputs preserve the input's reference script verbatim, only target
-      inputs already holding the subject policy, and leave protected-prefixed
-      tokens byte-equal on the continuing output (§10).
-- [ ] Add the 7th `RegistryNode` field `protected_prefixes` (and the 3rd
-      `minting_logic_script` if migrating from pre-`ebd9ffa`) to every datum
-      constructor/parser (§2, §7).
+      inputs already holding the subject policy, and carry at least the paired
+      input's lovelace (§10).
+- [ ] Add the 6th `RegistryNode` field `unfracking_logic_script` — before
+      `global_state_cs` — (and the 3rd `minting_logic_script` if migrating
+      from pre-`ebd9ffa`) to every datum constructor/parser (§2, §7).
+- [ ] If you offer unfracking, encode `UnfrackingRedeemer` for the standalone
+      validator, include the acted policy's hook withdraw-0, and skip the
+      action entirely for policies whose hook is unset (§9).
 - [ ] Add the 3rd protocol-params field `unfracking_cred` to your params-datum
       tooling (§8).
 - [ ] Decode the PLG redeemer's new `UnfrackingAct` variant and the reshaped
       `ThirdPartyAct { registry_node_idx, outputs_start_idx }` (§9).
 - [ ] **Stop caching node governance credentials** — resolve
       `transfer_logic_script` / `third_party_transfer_logic_script` /
-      `global_state_cs` / `protected_prefixes` fresh at build time; they are
-      updatable (§7).
+      `unfracking_logic_script` / `global_state_cs` fresh at build time; they
+      are updatable (§7).
 - [ ] In transfer builders, drop `TransferAct` proofs for pure-mint policies;
       keep exactly one per PLB input policy (§11).
 
@@ -724,18 +773,10 @@ When upgrading off-chain integration:
 
 ## 15. Coming next (not yet in `main`)
 
-Two re-audit fixes are prepared on separate branches (§12):
-
-- **R-03** — removes the pair-local no-op guard on `ThirdPartyAct`. No CBOR
-  surface change; the only observable effect is that a no-op forced respend
-  (subject amount unchanged) is no longer rejected by the validator. Branch:
-  `fix/r03-remove-pair-local-noop-guard`.
-- **R-04** — tightens issuance custody so a net-positive mint must land at PLB
-  even when pre-existing supply of the policy could otherwise mask an escape.
-  No validator-signature change; `issuance_mint` output-custody only. Two
-  candidate branches (input-aware and no-escape variants).
-
-This document will be updated when each lands in `main`.
+Nothing pending — the audit-closure surface described in this document is
+complete on `main`. In-place protocol upgradability (a coordination-datum
+mechanism that does not touch the surfaces above) is under separate
+development and will be documented when it lands.
 
 ---
 

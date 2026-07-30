@@ -57,17 +57,20 @@ CIP-68/102-aware substandard:
   reference NFT's datum (the transfer path does not pin output datums, so a
   CIP-68-aware substandard can permit datum updates), or handling royalty
   payouts. This is the substandard author's responsibility, not the framework's.
-- **`ThirdPartyAct` is forbidden from interfering** with them: list labels
-  100/500 in the node's protected prefixes (§2.2) and the administrator can
-  neither seize nor burn the companion assets. Only the owner — through the
-  substandard's transfer logic — can move them.
+- **Shielding them from the admin path is equally the substandard's job.** The
+  framework guarantees that the policy's `third_party_transfer_logic_script` is
+  invoked on every `ThirdPartyAct` (§2.1) with full transaction visibility —
+  so a CIP-68/102-aware third-party logic simply declines any action that
+  would extract or burn a label-100/500 token of its policy. The framework
+  itself is token-name-agnostic: it enforces per-policy custody, not per-token
+  roles (§2.2).
 - CIP-68/102 consumers locate companion assets by *policy id + CIP-67 label asset
   name* and read their datum regardless of on-chain location, so
   interoperability holds without any escape.
 
-In short: keep everything in the mini-ledger, make the substandard
-CIP-68/102-aware, and protect the companion labels. The administrator cannot
-seize, burn, or move them; a correctly-implemented substandard can.
+In short: keep everything in the mini-ledger and make the substandard
+CIP-68/102-aware **on both paths** — transfer logic moves companion assets the
+proper way, third-party logic refuses to seize or burn them.
 
 ---
 
@@ -87,7 +90,7 @@ substandard:
 |---|---|
 | A's `third_party_transfer_logic_script` is invoked (withdraw-0) | `third_party.ak` |
 | Each spent PLB UTxO is paired 1:1 with a continuing output preserving **address, datum, and reference script** byte-for-byte | `third_party.ak` |
-| **Non-subject** token quantities are conserved per pair, byte-for-byte — no other policy can be injected, redirected, split, or destroyed | `third_party.ak` |
+| **Non-subject** token quantities are conserved per pair, byte-for-byte — no other policy can be injected, redirected, split, or destroyed (ada is excepted: it may only *increase*, see below) | `third_party.ak` |
 | The paired input **must already hold** policy A — the admin cannot conjure A onto a UTxO that never held it (anti-injection), nor drag an unrelated UTxO into the action (anti-DoS) | `third_party.ak` |
 | The subject delta across all pairs reconciles against A's `mint`/burn; nothing escapes the PLB | `third_party.ak` |
 | Exactly **one** PLG redeemer per transaction — `ThirdPartyAct` and `TransferAct` are mutually exclusive (see §3.1) | `programmable_logic_global` |
@@ -97,42 +100,45 @@ one transaction; each spent PLB input gets its own paired output.
 
 **On the subject policy, the admin may change amounts in any direction.**
 A third-party action is a forced *transfer*, not only a removal: on each paired
-output the subject policy's non-protected tokens may be **decreased, removed
-entirely, increased, or left unchanged**. The framework does not require the
-amount to change — an admin can re-spend a holder's UTxO without altering its
-subject balance, a capability bounded by transaction fees rather than the
-validator; custody is unaffected either way. The per-pair check pins the
-protected subset (§2.2) and the non-subject tokens; the *direction* of the
-subject change is otherwise unconstrained per pair. The aggregate rule (the
-`mint`/burn-reconciled superset check above) keeps the *total* non-protected
-subject amount within the PLB across all outputs — so amounts are
-**redistributed** (or minted/burned), never created from nothing or made to
-escape. An increase on one UTxO must therefore be backed by a decrease on
-another seized input or by a mint of A.
+output the subject policy's tokens may be **decreased, removed entirely,
+increased, or left unchanged**. The framework does not require the amount to
+change — an admin can re-spend a holder's UTxO without altering its subject
+balance, a capability bounded by transaction fees rather than the validator;
+custody is unaffected either way. The per-pair check pins the non-subject
+tokens; the *direction* of the subject change is otherwise unconstrained per
+pair. The aggregate rule (the `mint`/burn-reconciled superset check above)
+keeps the *total* subject amount within the PLB across all outputs — so
+amounts are **redistributed** (or minted/burned), never created from nothing
+or made to escape. An increase on one UTxO must therefore be backed by a
+decrease on another seized input or by a mint of A.
 
-### 2.2 Protected prefixes — extraction the admin cannot perform
+**Ada on each pair may only grow.** The paired continuing output must carry at
+least the input's lovelace — a one-way ratchet, not an equality. Lovelace is
+not a programmable asset, so the admin can never drain a holder's ada while
+seizing; and because a top-up is always permitted, a protocol-parameter rise
+of the min-ADA calculation can never make a seizure permanently unsatisfiable.
 
-The `RegistryNode` carries `protected_prefixes`: an **issuer-declared,
-append-only** list of 4-byte CIP-67 asset-name label prefixes, kept in
-**strictly ascending order** (which deduplicates it and lets the framework
-validate the list and the append-only invariant in a single pass).
+### 2.2 Token-level carve-outs are substandard policy
 
-`ThirdPartyAct` may **not extract or burn** any token of policy A whose asset
-name begins with a protected prefix. On each paired UTxO the protected-labelled
-tokens must be **byte-equal** between input and continuing output; only the
-non-protected remainder may be seized or otherwise changed. This is
-**"preserve, not fail"**:
-co-locating a protected token in a UTxO does **not** block the admin from
-seizing everything else in it, and the protected token simply stays put.
+The framework's admin scope is **per-policy, not per-token**: within the
+subject policy, `ThirdPartyAct` does not distinguish token roles by asset
+name. Any carve-out at the token level — most importantly, shielding CIP-68
+reference NFTs (label 100) and CIP-102 royalty tokens (label 500) from seizure
+or admin burn — is the responsibility of the policy's own
+`third_party_transfer_logic_script`.
 
-The list is **append-only** — a registry-node update may only *add* prefixes,
-never remove one. Protection, once declared, cannot be revoked to enable a later
-seizure.
+This delegation is sound because of the §2.1 invocation guarantee: **no
+`ThirdPartyAct` on policy A can execute without A's third-party logic
+approving it**, and that logic sees the entire transaction — every paired
+input and output, every mint. A CIP-68/102-aware substandard therefore
+enforces, in its own code, rules such as "a label-100/500 token of my policy
+must be byte-equal across every pair and may never be burned". The framework
+guarantees the checkpoint exists; the substandard decides the policy at it.
 
-Typical use: protect CIP-68 reference NFTs (label 100, prefix `000643b0`) and
-CIP-102 royalty tokens (label 500, prefix `001f4d70`), so administrative seizure
-of the user token never sweeps the metadata/royalty infrastructure. This is the
-mechanism by which the §1 scope boundary is enforced on the admin path.
+Keeping token-role semantics out of the core is deliberate (§1): CIP-113
+controls custody at the policy level, and role conventions (CIP-68, CIP-102,
+or future standards) evolve independently — a substandard can adopt any of
+them without a framework change.
 
 ### 2.3 Freeze vs. extract
 
@@ -211,11 +217,11 @@ permanent limitation.
 
 ### 3.2 Registry-node update authority
 
-A node's three mutable fields — `transfer_logic_script`,
-`third_party_transfer_logic_script`, `global_state_cs` — and growth of
-`protected_prefixes` can be changed through the registry lifecycle (update) path,
-authorised by the registration credential (`minting_logic_script`). `key`,
-`next`, and `minting_logic_script` are frozen.
+A node's four mutable fields — `transfer_logic_script`,
+`third_party_transfer_logic_script`, `unfracking_logic_script`, and
+`global_state_cs` — can be changed through the registry lifecycle (update)
+path, authorised by the registration credential (`minting_logic_script`).
+`key`, `next`, and `minting_logic_script` are frozen.
 
 Two properties integrators must understand:
 
@@ -262,9 +268,14 @@ must understand:
   with the usual exposure window between them.
 - This is inherent to the eUTxO model, not a framework defect: there is no
   account-style "seize the whole balance in one call". Holder-driven
-  consolidation (the Unfracking action) and substandard-level UTxO-shape
-  guidance reduce fragmentation in practice, but the administrator cannot assume
-  a holder's balance lives in a single UTxO.
+  consolidation (the Unfracking action — available for a policy only when its
+  issuer has registered an `unfracking_logic_script` hook) and
+  substandard-level UTxO-shape guidance reduce fragmentation in practice, but
+  the administrator cannot assume a holder's balance lives in a single UTxO.
+  **Issuers who rely on `ThirdPartyAct` against fragmented balances should
+  register an unfracking hook** — without one, holders cannot consolidate
+  their UTxOs and the fragmentation-mitigation story does not apply to that
+  policy.
 
 ---
 

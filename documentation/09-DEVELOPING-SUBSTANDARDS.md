@@ -97,7 +97,7 @@ Throughout this document we use two abbreviations:
 
 ## What You Must Implement
 
-A substandard consists of **three withdraw-zero validators** (stake validators invoked via 0-ADA withdrawals):
+A substandard consists of **three required withdraw-zero validators** (stake validators invoked via 0-ADA withdrawals), plus an **optional fourth** — the unfracking hook:
 
 ### 1. Issuance Logic (withdraw)
 
@@ -135,10 +135,11 @@ Your transfer logic validator decides **what conditions must be met for a transf
 > framework's.** Reference NFTs and royalty tokens stay in the PLB under the
 > same policy. Transferring them is allowed — your CIP-68/102-aware transfer and
 > minting logic must ensure it happens the proper way (moving them, updating a
-> reference NFT's datum, handling royalties). List their CIP-67 labels (100 /
-> 500) in the registry node's `protected_prefixes` so `ThirdPartyAct` cannot
-> seize or burn them. See
-> [`03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md`](./03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md) §1.
+> reference NFT's datum, handling royalties). Shielding them from the admin
+> path is your third-party logic's job (§3 below): it runs on every
+> `ThirdPartyAct` of your policy and must decline any action that would
+> extract or burn a label-100/500 token. See
+> [`03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md`](./03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md) §1–§2.
 
 ### 3. Third-Party Transfer Logic (withdraw)
 
@@ -149,9 +150,11 @@ Invoked when a **third party** (not the token owner) moves tokens. The PLG looks
 
 **Scope and responsibility.** The base layer guarantees the structural envelope
 (paired-output address/datum/reference-script preservation, byte-for-byte
-non-subject conservation, anti-injection) and honours the node's
-`protected_prefixes` — labels it may never seize or burn. What it does **not**
-decide is *who* is seizable: a `VerificationKey`-staked UTxO is a user wallet
+non-subject conservation, a pair-level ada ratchet — output ada may only grow —
+and anti-injection). What it does **not** decide is *what* within your policy
+is off-limits (token-level carve-outs — e.g. CIP-68/102 companion labels — are
+enforced by **your** logic here, which sees the whole transaction), nor *who*
+is seizable: a `VerificationKey`-staked UTxO is a user wallet
 (extraction is appropriate), but a script-staked UTxO is ambiguous (smart wallet
 vs DeFi pool), so **your** third-party logic owns that call. Two reference
 patterns gate extraction of script-staked inputs — an issuer **allowlist** of
@@ -159,11 +162,54 @@ known protocols, or **consent** (the script's own withdraw-0 must fire in the
 same tx). Only *extraction* is gated; *freeze* is unconditional. See
 [`03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md`](./03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md) §2 for the full specification.
 
+### 4. Unfracking Hook (withdraw, optional)
+
+Invoked when a **holder restructures their own PLB UTxOs** for your policy
+(`UnfrackingAct`) — e.g. extracting your token from a UTxO where it is
+co-located with a frozen third-party token, or consolidating a fragmented
+balance. The standalone `unfracking` validator looks up
+`unfracking_logic_script` from your registry node and requires its withdraw-0.
+
+**The default is deny.** If you never set this field (`empty_vkey`), your
+policy's tokens cannot be unfracked at all. Registering a hook is the opt-in —
+and it is deliberate that *you* make that call: unfracking runs **without your
+transfer logic** (that bypass is its purpose — a frozen policy must not be able
+to hold a holder's other assets hostage), so the hook is the only gate you
+have over the action.
+
+**What the framework already guarantees** (your hook does not re-check it):
+single owner across all restructured inputs, holder authorisation
+(signature or stake-script withdraw-0), full-strip pairing (your policy's
+tokens leave each restructured UTxO entirely; every co-resident policy's
+tokens *and the UTxO's datum* ride through byte-identically), zero mint, and
+strict conservation — the stripped tokens land, in full, only at the owner's
+own address.
+
+**What your hook decides** — it sees the whole transaction:
+
+- *Stateless token*: usually nothing. A minimal always-approve withdraw script
+  is enough; registering it simply enables unfracking for your holders.
+- *Stateful token* (datum-carrying): this is where your restructuring rules
+  live. The framework does not constrain the datums of the **new** outputs
+  receiving your tokens — your hook must validate them (state moved intact,
+  amounts consistent with datum claims, merges/splits of per-UTxO state
+  handled per your semantics). The framework preserves what stays; **your hook
+  governs what moves.**
+- Optionally, layout policy: number of destination outputs, minimum sizes,
+  whether consolidation across UTxOs with differing datums is allowed, etc.
+
+> **Two cautions.** (a) Your off-chain accounting must expect same-owner
+> movements of your token that never invoked your transfer logic. (b) An
+> unfracking act on *another* policy can move that policy's tokens out of a
+> UTxO that also holds yours — your tokens and the datum are byte-preserved,
+> so nothing about your state changes, but UTxO shapes do. Anchor any state
+> semantics to token presence, never to datum shape alone.
+
 ### Summary
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│              YOUR SUBSTANDARD (3 validators)              │
+│        YOUR SUBSTANDARD (3 validators + 1 optional)       │
 │                                                          │
 │  ┌────────────────┐ ┌────────────────┐ ┌──────────────┐ │
 │  │ Issuance Logic  │ │ Transfer Logic  │ │ 3rd Party    │ │
@@ -172,6 +218,10 @@ same tx). Only *extraction* is gated; *freeze* is unconditional. See
 │  │ Who can         │ │ Rules for       │ │ Admin        │ │
 │  │ mint/burn?      │ │ owner transfers │ │ operations   │ │
 │  └────────────────┘ └────────────────┘ └──────────────┘ │
+│  ┌──────────────────────────────────────────────────────┐ │
+│  │ Unfracking Hook (withdraw, optional — default deny)   │ │
+│  │ May holders restructure their UTxOs of your policy?  │ │
+│  └──────────────────────────────────────────────────────┘ │
 │                                                          │
 │  ┌──────────────────────────────────────────────────────┐ │
 │  │ State Management (optional)                          │ │
@@ -181,7 +231,7 @@ same tx). Only *extraction* is gated; *freeze* is unconditional. See
 └──────────────────────────────────────────────────────────┘
 ```
 
-All three are registered in the **RegistryNode** when a token is registered:
+All of them are registered in the **RegistryNode** when a token is registered:
 
 ```aiken
 type RegistryNode {
@@ -190,8 +240,8 @@ type RegistryNode {
   minting_logic_script: Credential,              // YOUR issuance / registration authority
   transfer_logic_script: Credential,             // YOUR transfer logic
   third_party_transfer_logic_script: Credential, // YOUR 3rd party logic
+  unfracking_logic_script: Credential,           // YOUR unfracking hook (empty_vkey = unfracking forbidden)
   global_state_cs: ByteArray,                    // YOUR global state NFT (optional)
-  protected_prefixes: List<ByteArray>,           // CIP-67 labels ThirdPartyAct may not seize/burn (append-only)
 }
 ```
 
@@ -359,6 +409,7 @@ When a new programmable token is registered, a `RegistryNode` entry is created i
 - Your **issuance logic** credential (`minting_logic_script` — also baked into the `issuance_mint` policy as a parameter at token creation time)
 - Your **transfer logic** credential
 - Your **third-party transfer logic** credential
+- Your **unfracking hook** credential (or `empty_vkey` if you decline unfracking)
 - Your **global state** currency symbol (if applicable)
 
 The registry-update mechanics are handled by the core infrastructure (`registry_mint`), but **your issuance logic withdraw-0 runs at registration** — `registry_mint` requires it in `tx.withdrawals` as proof that your substandard instance authorises the registration (the *proof of instance* check). So your validators must be compiled, deployed, and able to validate a registration transaction before the token can be registered.
@@ -436,8 +487,9 @@ changed in place after registration:
 
 - `transfer_logic_script`
 - `third_party_transfer_logic_script`
+- `unfracking_logic_script` (settable, changeable, and unsettable — back to
+  `empty_vkey`, which forbids unfracking again)
 - `global_state_cs`
-- growth of `protected_prefixes` (append-only — prefixes may be added, never removed)
 
 `key`, `next`, and `minting_logic_script` are **frozen**. Updates are
 **retroactive**: the new transfer / third-party logic governs *all existing
@@ -463,7 +515,7 @@ withdraw-0 credential is checked in three different contexts:
 
 So **your issuance-logic validator runs in all three** — and by default, whoever
 can mint can also register and reconfigure the registry entry (transfer logic,
-third-party logic, global state, protected prefixes).
+third-party logic, unfracking hook, global state).
 
 > **The in-place update path requires a *script* `minting_logic_script`.**
 > `registry_spend` authorises a node update by checking that

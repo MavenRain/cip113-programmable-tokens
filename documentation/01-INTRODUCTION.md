@@ -162,8 +162,9 @@ A sorted linked list of registered programmable tokens, stored as on-chain UTxOs
 - Issuance (minting-logic) script credential — also the entry's lifecycle authority
 - Transfer validation script credential
 - Issuer control (third-party) script credential
+- Unfracking-hook script credential (issuer opt-in; unset means holders cannot
+  restructure UTxOs of this token)
 - Optional global state reference (e.g., denylist)
-- Protected asset-name prefixes that issuer actions may never seize or burn
 
 The linked list structure enables **O(1) verification** - you can prove a token is registered (or not registered) with constant-time lookups.
 

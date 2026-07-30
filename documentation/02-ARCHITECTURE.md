@@ -97,12 +97,13 @@ The diagram above shows the **core CIP-113 standard** (Token Custody, Coordinati
 | Validator | Type | Parameters | Purpose |
 |-----------|------|------------|---------|
 | `programmable_logic_base` | Spend | `stake_cred` | Custody of all programmable token UTxOs. Delegates to global validator. |
-| `programmable_logic_global` | Stake (withdraw) | `protocol_params_cs` | Core coordinator. Validates transfers, checks registry, invokes transfer logic. |
+| `programmable_logic_global` | Stake (withdraw) | `params_policy` | Core coordinator. Validates transfers, checks registry, invokes transfer logic. |
 | `protocol_params_mint` | Mint | `utxo_ref`, `always_fail_hash` | One-shot mint of the protocol parameters NFT. |
 | `registry_mint` | Mint | `utxo_ref`, `issuance_cbor_hex_cs`, `registry_spend_cred` | Manages the sorted linked list of registered token policies. |
 | `registry_spend` | Spend | `protocol_params_cs` | Guards registry node UTxOs; only allows spending when `registry_mint` is active. |
 | `issuance_mint` | Mint | `programmable_logic_base`, `registry_node_cs`, `minting_logic_cred`, `plg_stake_cred` | Mints/burns programmable tokens. Parameterized per token type. |
 | `issuance_cbor_hex_mint` | Mint | `utxo_ref` | One-shot mint of the reference NFT holding issuance script template bytes. |
+| `unfracking` | Stake (withdraw) | `params_policy` | Enforces the holder-restructuring (UnfrackingAct) invariants, including the acted policy's issuer hook. |
 
 Substandard validators (transfer logic, denylist management, etc.) live in the [`substandards/`](https://github.com/cardano-foundation/cip113-programmable-tokens-platform/tree/main/src/substandards) directory as separate Aiken modules.
 
@@ -302,15 +303,18 @@ type RegistryNode {
   minting_logic_script: Credential,            // Stake validator for issuance / registration authority
   transfer_logic_script: Credential,           // Stake validator for transfer rules
   third_party_transfer_logic_script: Credential, // Stake validator for seizure/freeze
+  unfracking_logic_script: Credential,         // Stake validator gating holder restructuring (empty_vkey = forbidden)
   global_state_cs: ByteArray,                  // Optional NFT for global state (e.g., denylist)
-  protected_prefixes: List<ByteArray>,         // Append-only CIP-67 label prefixes ThirdPartyAct may not seize/burn
 }
 ```
 
-`protected_prefixes` is an issuer-declared, append-only list of 4-byte CIP-67
-asset-name label prefixes (kept in strictly ascending order) that the admin path
-cannot extract or burn — see
-[`03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md`](./03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md) §2.2.
+`unfracking_logic_script` is the issuer-declared **unfracking constraint hook**:
+its withdraw-0 must be invoked by any `UnfrackingAct` on this policy. The
+default is **deny** — an unset hook (`empty_vkey`, an empty verification key)
+means the policy's tokens cannot be unfracked at all. Issuers opt in by
+registering a hook; a stateful (datum-carrying) token's hook is where its
+restructuring/state-transition rules live. See the unfracking flow below and
+[`09-DEVELOPING-SUBSTANDARDS.md`](./09-DEVELOPING-SUBSTANDARDS.md).
 
 ### BlacklistNode (freeze-and-seize substandard)
 
@@ -349,12 +353,25 @@ type ProgrammableLogicGlobalRedeemer {
     registry_node_idx: Int, // The subject policy's registry node (one policy per tx)
     outputs_start_idx: Int,
   }
-  // Finding 17: Unfracking — a holder redistributes the programmable tokens they
-  // already hold across their own PLB UTxOs, WITHOUT invoking any substandard
-  // transfer logic. Value-preserving, same-owner. No payload: the standalone
-  // `unfracking` withdraw-0 validator (its credential is the params datum's
-  // `unfracking_cred`) enforces the invariants; PLG only checks it is invoked.
+  // Unfracking — a holder restructures their own PLB UTxOs for ONE registered
+  // policy (e.g. splitting a multi-policy UTxO so a freeze on one policy stops
+  // collaterally freezing the others). Value-preserving, same-owner, and gated
+  // by the acted policy's issuer via the registry node's
+  // unfracking_logic_script hook (default-deny). No payload here: the
+  // standalone `unfracking` withdraw-0 validator (its credential is the params
+  // datum's `unfracking_cred`) enforces the invariants; PLG only checks it is
+  // invoked.
   UnfrackingAct
+}
+```
+
+**Standalone unfracking validator** (`UnfrackingRedeemer` — the redeemer of the
+`unfracking` withdraw-0 itself, same index-hint discipline as `ThirdPartyAct`):
+
+```aiken
+type UnfrackingRedeemer {
+  registry_node_idx: Int,   // The acted policy's registry node in reference inputs
+  outputs_start_idx: Int,   // Where the paired continuing outputs begin
 }
 ```
 
@@ -438,17 +455,54 @@ Key invariant: the total programmable token value in outputs at the `prog_logic_
 The `ThirdPartyAct` redeemer handles administrative / compliance operations — forced transfer, seizure, freeze enforcement, or burn. It differs from transfers:
 
 1. **No ownership check** — the `third_party_transfer_logic_script` authorizes the action instead of the stake credential owner
-2. **Amount redistribution** — `ThirdPartyAct` is a forced transfer: the subject policy's non-protected tokens on each paired output may be decreased, fully removed, increased, or left unchanged. Aggregate conservation (below) keeps the *total* non-protected subject amount across all PLB outputs accounting for every seized input plus any mint/burn — tokens are redistributed within the PLB, never created from nothing or made to escape
+2. **Amount redistribution** — `ThirdPartyAct` is a forced transfer: the subject policy's tokens on each paired output may be decreased, fully removed, increased, or left unchanged. Aggregate conservation (below) keeps the *total* subject amount across all PLB outputs accounting for every seized input plus any mint/burn — tokens are redistributed within the PLB, never created from nothing or made to escape
 3. **Per-pair mapping** — each spent PLB input is paired positionally with a continuing output (the first pair starts at `outputs_start_idx`); the action covers every PLB input that holds the subject policy
-4. **Preservation** — the paired output must preserve the holder's address, datum, **and reference script**, changing only the subject policy's non-protected tokens; all non-subject tokens are conserved byte-for-byte
+4. **Preservation** — the paired output must preserve the holder's address, datum, **and reference script**, changing only the subject policy's tokens; all non-subject tokens are conserved byte-for-byte, and the pair's ada may only **increase** (a one-way ratchet: the admin cannot drain holder ada, and a min-ADA parameter rise can always be absorbed by a top-up)
 5. **Anti-injection / anti-DoS** — the paired input must already hold the subject policy, so the admin can neither inject the policy onto a UTxO that never held it nor drag an unrelated UTxO into the action
-6. **Protected prefixes** — tokens whose CIP-67 label prefix is on the node's `protected_prefixes` list cannot be extracted or burned ("preserve, not fail")
-7. **One policy per transaction** — `ThirdPartyAct` targets exactly one registry node (see scope note below)
+6. **One policy per transaction** — `ThirdPartyAct` targets exactly one registry node (see scope note below)
 
-> **Scope & limits.** The full extraction scope — protected prefixes, the
+> **Scope & limits.** The full extraction scope — token-level carve-outs (e.g.
+> CIP-68/102 companion assets, a substandard responsibility), the
 > freeze-vs-extract asymmetry, who is seizable (holder scope), and the
 > single-policy-per-transaction constraint — is specified in
 > [`03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md`](./03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md).
+
+### Unfracking (Holder Restructuring) Flow
+
+`UnfrackingAct` lets a holder restructure the PLB UTxOs they own for **one
+registered policy** — the motivating case being a "fracked" UTxO holding
+several policies, where a freeze on one policy locks them all together
+(spending the UTxO would need the frozen policy's transfer proof). Acting on
+one policy moves its tokens into their own UTxO(s) while everything else stays
+put. It differs from both other actions:
+
+1. **Issuer-gated, default-deny** — the acted policy's registry node names an
+   `unfracking_logic_script` hook whose withdraw-0 must be invoked. An unset
+   hook means the policy cannot be unfracked. No transfer logic runs for any
+   policy — that bypass is the point (a frozen policy cannot hold the
+   restructuring hostage) — the hook is the issuer's gate instead
+2. **Single owner** — every PLB input must carry the same stake credential
+   (pinned by the first); a vkey owner signs, a script owner's withdraw-0 runs.
+   Tokens never change owner: acted tokens may only land in outputs at the
+   owner's own address
+3. **Full strip per pair** — each PLB input pairs positionally with a
+   continuing output preserving address, datum, reference script, and every
+   non-acted policy's tokens byte-for-byte; the acted policy must leave the
+   pair **entirely** (a partial strip would leave the continuing UTxO just as
+   stuck). Ada is unconstrained — the single owner authorised the action
+4. **Strictly value-preserving** — `tx.mint` must be zero, and the acted
+   totals across the owner's non-paired outputs must **equal** the totals
+   across the inputs: no leak, no fabrication
+5. **State stays with the framework or the hook, never in between** — a
+   co-resident policy's tokens *and datum* ride through byte-identically
+   (its logic never runs, so nothing about it may change); the datums of the
+   new outputs receiving the acted tokens are the hook's jurisdiction (this is
+   where a stateful token's issuer validates state transitions)
+
+The transaction carries up to four withdraw-0s: PLG (`UnfrackingAct` arm,
+which only requires the standalone validator), the `unfracking` validator
+itself (all invariants above), the acted policy's issuer hook, and the owner's
+stake script (or a vkey signature instead).
 
 ### Token Registration Flow
 

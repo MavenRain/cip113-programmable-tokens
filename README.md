@@ -51,7 +51,7 @@ Programmable tokens are **native Cardano assets** with an additional layer of va
 - 🚫 **Freeze & Seize** — Optional issuer controls for regulatory compliance
 - ⚡ **Constant-Time Lookups** — Sorted linked list registry enables O(1) token verification
 - 🔗 **Native Asset Based** — Built on Cardano's native token infrastructure with no hard fork required
-- 🧹 **Unfracking** — Holder-driven UTxO restructuring that isolates each policy in its own UTxO, containing freeze collateral damage
+- 🧹 **Unfracking** — Issuer-gated, holder-driven UTxO restructuring that isolates a policy in its own UTxO, containing freeze collateral damage
 - 🧩 **Extensible** — Support for denylists, allowlists, time-locks, and custom policies
 
 ## Use Cases
@@ -81,7 +81,7 @@ aiken build
 aiken check
 ```
 
-All tests should pass (280+ unit tests and benchmarks at the time of writing).
+All tests should pass (290 unit tests and benchmarks at the time of writing).
 
 ## Project Structure
 
@@ -96,7 +96,7 @@ All tests should pass (280+ unit tests and benchmarks at the time of writing).
 │   ├── issuance_mint.ak                    # Token minting/burning policy
 │   ├── issuance_cbor_hex_mint.ak           # Issuance script template reference NFT
 │   ├── protocol_params_mint.ak             # Protocol parameters NFT (one-shot)
-│   ├── unfracking.ak                       # Holder-driven UTxO restructuring (withdraw-0)
+│   ├── unfracking.ak                       # Holder-driven, issuer-gated UTxO restructuring (withdraw-0)
 │   └── always_fail.ak                      # Permanent lock for reference NFTs
 ├── lib/                                    # Shared library modules
 │   ├── types.ak                            # Core data types
@@ -115,7 +115,7 @@ All tests should pass (280+ unit tests and benchmarks at the time of writing).
 
 - **[Introduction](./documentation/01-INTRODUCTION.md)** — Problem statement, concepts, and benefits
 - **[Architecture](./documentation/02-ARCHITECTURE.md)** — System design, validator coordination, on-chain data structures, and validation flows
-- **[Control Scope & Admin Authority](./documentation/03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md)** — What issuers can and cannot do: third-party action scope, protected prefixes, registry lifecycle authority
+- **[Control Scope & Admin Authority](./documentation/03-CONTROL-SCOPE-AND-ADMIN-AUTHORITY.md)** — What issuers can and cannot do: third-party action scope, token-level carve-outs, registry lifecycle authority
 - **[Developing Substandards](./documentation/09-DEVELOPING-SUBSTANDARDS.md)** — Guide for implementing new substandards (issuance, transfer, and third-party logic)
 - **[Integration Guides](./documentation/08-INTEGRATION-GUIDES.md)** — For wallet developers, indexers, and dApp developers
 
@@ -129,7 +129,7 @@ These components form the shared infrastructure that all programmable tokens use
 
 #### 1. Token Registry (On-Chain Directory)
 
-A sorted linked list of registered programmable tokens, implemented as on-chain UTxOs with NFT markers. Each registry entry contains the token policy ID, the substandard's issuance (minting-logic), transfer, and third-party (issuer control) script credentials, an optional global state reference, and a list of protected asset-name prefixes that third-party actions may never seize or burn. The sorted structure enables O(1) membership and non-membership proofs via covering nodes. Entries are live configuration: the governance fields can be updated in place by the token's lifecycle authority (its issuance credential), while the policy ID and that authority itself are immutable.
+A sorted linked list of registered programmable tokens, implemented as on-chain UTxOs with NFT markers. Each registry entry contains the token policy ID, the substandard's issuance (minting-logic), transfer, third-party (issuer control), and unfracking-hook script credentials, and an optional global state reference. The sorted structure enables O(1) membership and non-membership proofs via covering nodes. Entries are live configuration: the governance fields can be updated in place by the token's lifecycle authority (its issuance credential), while the policy ID and that authority itself are immutable.
 
 #### 2. Programmable Logic Base + Global Validator
 
@@ -163,7 +163,7 @@ Substandard implementations live in the platform repository:
 | `registry_spend` | Spend | Guards registry node UTxOs |
 | `issuance_mint` | Mint | Mints/burns programmable tokens (parameterized per token type); its issuance credential doubles as the registry-lifecycle authority |
 | `issuance_cbor_hex_mint` | Mint | One-shot mint of issuance script template reference NFT |
-| `unfracking` | Stake (withdraw) | Holder-driven restructuring of PLB UTxOs into single-policy UTxOs (no transfer logic involved) |
+| `unfracking` | Stake (withdraw) | Holder-driven, issuer-gated restructuring of PLB UTxOs — strips one policy into its own UTxO(s) without invoking transfer logic |
 | `always_fail` | Spend | Permanently locks reference NFTs (e.g. `IssuanceCborHex`) so they can never be spent |
 
 See the [Architecture doc](./documentation/02-ARCHITECTURE.md) for detailed validator interactions and validation flows. For substandard validators, see the [platform repository](https://github.com/cardano-foundation/cip113-programmable-tokens-platform/tree/main/src/substandards).
@@ -241,7 +241,7 @@ This implementation is based on the foundational [CIP-143 (Interoperable Program
 - ✅ Token issuance, transfer, third-party action, and unfracking flows working
 - ✅ Freeze & seize functionality complete (in the [platform repo](https://github.com/cardano-foundation/cip113-programmable-tokens-platform))
 - ✅ Denylist system operational
-- ✅ Good test coverage (280+ checks passing)
+- ✅ Good test coverage (290 checks passing)
 - ✅ Tested on Preview testnet (limited scope)
 - ✅ Professional security audit performed — all fixes from the initial audit and the follow-up re-audit round are merged
 - ⏳ Final audit report pending publication
@@ -252,7 +252,7 @@ This implementation is based on the foundational [CIP-143 (Interoperable Program
 - ✅ One-shot minting policies for protocol components
 - ✅ Custody no-escape guarantee — minted programmable tokens cannot bypass the shared custody address
 - ✅ Registry entries mutable only by the token's lifecycle authority; policy ID and that authority itself immutable
-- ✅ Protected asset-name prefixes exempt from third-party seizure/burn
+- ✅ Third-party actions structurally bounded — per-pair address/datum/reference-script preservation, anti-injection, one-way ada ratchet
 
 ## Security Considerations
 

@@ -64,13 +64,15 @@ validator programmable_logic_global(params_policy: PolicyId) {
           outputs_start_idx,
         )
 
-      // Finding 17: holder-driven UTxO redistribution. No registry node,
-      // no proofs, no substandard logic — purely a value-preserving
-      // reshape of the holder's own PLB UTxOs. The invariants are
-      // enforced by the standalone unfracking withdraw-0
-      // validator, whose credential lives in the protocol-params datum
-      // (field 2 — read only by this branch); PLG only gates on its
-      // presence so the hot-path reference script stays small.
+      // Holder-driven, issuer-gated restructuring of the holder's own
+      // PLB UTxOs (single policy, value-preserving). No transfer logic
+      // runs — that bypass is the point — but the action is NOT
+      // unchecked: the standalone unfracking withdraw-0 validator
+      // (credential in the protocol-params datum, field 2 — read only
+      // by this branch) resolves the acted policy's registry node and
+      // requires its issuer's unfracking hook alongside every other
+      // invariant. PLG only gates on the validator's presence so the
+      // hot-path reference script stays small.
       UnfrackingAct ->
         pairs.has_key_or_fail(self.withdrawals, unfracking_cred_field(fields))
     }
